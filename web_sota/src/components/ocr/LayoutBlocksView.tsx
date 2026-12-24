@@ -34,8 +34,8 @@ export const LayoutBlocksView: React.FC<LayoutBlocksViewProps> = ({ blocks }) =>
       const matchLabel = selectedLabel === "all" || (b.label || "Text") === selectedLabel;
       const matchSearch =
         !searchQuery.trim() ||
-        (b.text && b.text.toLowerCase().includes(searchQuery.toLowerCase())) ||
-        (b.label && b.label.toLowerCase().includes(searchQuery.toLowerCase()));
+        Boolean(b.text?.toLowerCase().includes(searchQuery.toLowerCase())) ||
+        Boolean(b.label?.toLowerCase().includes(searchQuery.toLowerCase()));
       return matchLabel && matchSearch;
     });
   }, [blocks, selectedLabel, searchQuery]);

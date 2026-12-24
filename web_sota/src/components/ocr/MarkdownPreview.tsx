@@ -10,7 +10,7 @@ interface MarkdownPreviewProps {
  * Renders headings, tables, lists, blockquotes, code blocks, bold/italics, and math formulas.
  */
 export const MarkdownPreview: React.FC<MarkdownPreviewProps> = ({ content, className = "" }) => {
-  if (!content || !content.trim()) {
+  if (!content?.trim()) {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-slate-400 text-sm italic">
         No document content to display.

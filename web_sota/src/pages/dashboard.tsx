@@ -1,53 +1,28 @@
 import {
-  Activity,
+  CheckCircle2,
   Columns2,
-  Cpu,
-  Eye,
-  EyeOff,
-  FileText,
+  FileDown,
   Loader2,
-  Printer,
   RefreshCw,
   RotateCcw,
-  Rows3,
   Scan,
-  ScanLine,
-  Server,
-  Sparkles,
+  Sun,
   Upload,
   X,
   XCircle,
-  Zap,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { LlmOnboarding } from "@/components/llm/LlmOnboarding";
+import { type BackendInfo, DashboardHero, type HealthInfo, type ScannerInfo } from "@/components/ocr/DashboardHero";
 import { OcrResultPanel } from "@/components/ocr/OcrResultPanel";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { useOcrTextStore, useScanStore } from "@/store";
 
 const DEFAULT_BACKEND_KEY = "ocr_default_backend";
-
-interface ScannerInfo {
-  device_id: string;
-  name: string;
-  type: string;
-}
-
-interface BackendInfo {
-  name: string;
-  available: boolean;
-}
-
-interface HealthInfo {
-  status: string;
-  server: string;
-  version: string;
-  uptime_seconds: number;
-  tool_count: number;
-}
+const AUTO_RUN_OCR_KEY = "ocr_auto_run_on_drop";
 
 export function Dashboard() {
   const navigate = useNavigate();
@@ -69,8 +44,12 @@ export function Dashboard() {
   const [watcherActive, setWatcherActive] = useState(false);
   const [watcherScans, setWatcherScans] = useState(0);
   const [preservePhotocopyScan, setPreservePhotocopyScan] = useState(true);
+  const [autoRunOnDrop, setAutoRunOnDrop] = useState(() => localStorage.getItem(AUTO_RUN_OCR_KEY) === "1");
+  const [refreshing, setRefreshing] = useState(false);
+  const [savingToDepot, setSavingToDepot] = useState(false);
+  const [savedToDepot, setSavedToDepot] = useState(false);
+  const [docToolBusy, setDocToolBusy] = useState<"pdf" | "split" | "shadow" | null>(null);
 
-  // User-facing layout & mode enhancements
   const [splitView, setSplitView] = useState<boolean>(true);
   const [zoomLevel, setZoomLevel] = useState<number>(100);
   const [ocrMode, setOcrMode] = useState<"markdown" | "text">("markdown");
@@ -80,9 +59,8 @@ export function Dashboard() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Generate object preview URL for uploaded image files
   useEffect(() => {
-    if (droppedFile && droppedFile.type.startsWith("image/")) {
+    if (droppedFile?.type.startsWith("image/")) {
       const url = URL.createObjectURL(droppedFile);
       setDroppedFilePreview(url);
       return () => URL.revokeObjectURL(url);
@@ -92,10 +70,8 @@ export function Dashboard() {
 
   const activeImageUrl = droppedFilePreview || lastScan.imageUrl;
 
-  // Auto-detect best available backend
   const effectiveBackend = useMemo(() => {
     if (selectedBackend === "auto") {
-      // Prefer indra-ocr if available, then unlimited-ocr, else auto
       if (backends.some((b) => b.name === "indra-ocr" && b.available)) return "indra-ocr";
       if (backends.some((b) => b.name === "unlimited-ocr" && b.available)) return "unlimited-ocr";
       return "auto";
@@ -103,13 +79,20 @@ export function Dashboard() {
     return selectedBackend;
   }, [selectedBackend, backends]);
 
+  const handleSelectBackend = useCallback((id: string) => {
+    setSelectedBackend(id);
+    localStorage.setItem(DEFAULT_BACKEND_KEY, id);
+  }, []);
+
+  const handleToggleAutoRun = useCallback((enabled: boolean) => {
+    setAutoRunOnDrop(enabled);
+    localStorage.setItem(AUTO_RUN_OCR_KEY, enabled ? "1" : "0");
+  }, []);
+
   const fetchScanners = useCallback(async () => {
     try {
       const res = await fetch("/api/scanners");
-      const data = await res.json().catch(() => {
-        console.error("dashboard: failed to parse scanners response");
-        return {};
-      });
+      const data = await res.json().catch(() => ({}));
       const list = data.scanners || [];
       setScanners(list);
       if (data.error) setError(data.error);
@@ -119,7 +102,7 @@ export function Dashboard() {
         setSelectedScanner(list[0].device_id);
       }
     } catch {
-      setError("Failed to reach backend — is it running?");
+      setError("Failed to reach backend -- is it running?");
     }
   }, [selectedScanner]);
 
@@ -133,7 +116,7 @@ export function Dashboard() {
       const data = await res.json();
       setBackends(data.backends || []);
     } catch {
-      setError("Failed to reach backend — is it running?");
+      setError("Failed to reach backend -- is it running?");
     }
   }, []);
 
@@ -191,7 +174,13 @@ export function Dashboard() {
     };
   }, [fetchScanners, fetchBackends, fetchHealth, fetchWatcherStatus]);
 
-  // Poll job status
+  const stopPoll = useCallback(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
   const pollJob = useCallback(
     (jobId: string) => {
       stopPoll();
@@ -201,6 +190,7 @@ export function Dashboard() {
           if (!res.ok) {
             stopPoll();
             setOcrStatus("failed");
+            setScanning(false);
             setError("Job not found");
             return;
           }
@@ -230,35 +220,232 @@ export function Dashboard() {
         }
       }, 1500);
     },
-    [setOcrStatus, setOcrText, setOcrResult],
+    [setOcrStatus, setOcrText, setOcrResult, stopPoll],
   );
 
-  const stopPoll = () => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
-    }
-  };
+  useEffect(() => () => stopPoll(), [stopPoll]);
 
-  useEffect(() => () => stopPoll(), []);
+  const runOcrOnFile = useCallback(
+    async (file: File) => {
+      setError(null);
+      setStatusMsg(null);
+      setSavedToDepot(false);
+      setScanning(true);
+      setOcrStatus("processing");
+      setOcrText("");
+
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+        formData.append("ocr_mode", ocrMode);
+        formData.append("backend", effectiveBackend);
+        formData.append("math", String(mathMode));
+
+        const res = await fetch("/api/upload", { method: "POST", body: formData });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.detail || `Upload failed (${res.status})`);
+        }
+        const data = await res.json();
+        const jobId = data.job_id;
+        if (!jobId) throw new Error("No job ID returned");
+        setOcrJobId(jobId);
+        setLastOcrJobId(jobId);
+        setStatusMsg(`Processing ${file.name} with ${effectiveBackend}...`);
+        pollJob(jobId);
+      } catch (err: unknown) {
+        setScanning(false);
+        setOcrStatus("failed");
+        setError(err instanceof Error ? err.message : "Unknown error");
+      }
+    },
+    [ocrMode, effectiveBackend, mathMode, setOcrStatus, setOcrText, setOcrJobId, setLastOcrJobId, pollJob],
+  );
+
+  const acceptIncomingFile = useCallback(
+    (file: File, sourceLabel?: string) => {
+      setDroppedFile(file);
+      setSavedToDepot(false);
+      setError(null);
+      if (autoRunOnDrop) {
+        void runOcrOnFile(file);
+      } else {
+        setStatusMsg(sourceLabel ? `${sourceLabel}: ${file.name} ready (press Ctrl+Enter to OCR)` : null);
+      }
+    },
+    [autoRunOnDrop, runOcrOnFile],
+  );
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
     const file = e.dataTransfer.files[0];
-    if (file) {
-      setDroppedFile(file);
-      setError(null);
-      setStatusMsg(null);
-    }
+    if (file) acceptIncomingFile(file, "Dropped");
   };
 
   const handleFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (file) {
-      setDroppedFile(file);
-      setError(null);
-      setStatusMsg(null);
+    if (file) acceptIncomingFile(file, "Selected");
+  };
+
+  const handlePasteFromClipboard = useCallback(async () => {
+    setError(null);
+    if (!navigator.clipboard?.read) {
+      setStatusMsg("Press Ctrl+V to paste a screenshot or image directly into the workspace.");
+      return;
+    }
+    try {
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const imageType = item.types.find((t) => t.startsWith("image/"));
+        if (imageType) {
+          const blob = await item.getType(imageType);
+          const ext = imageType.split("/")[1] || "png";
+          const pastedFile = new File([blob], `clipboard-${Date.now()}.${ext}`, { type: imageType });
+          acceptIncomingFile(pastedFile, "Pasted screenshot");
+          return;
+        }
+      }
+      setError("No image found in clipboard. Copy a screenshot first, then click Paste or press Ctrl+V.");
+    } catch {
+      setStatusMsg("Clipboard access blocked by browser -- press Ctrl+V directly to paste an image.");
+    }
+  }, [acceptIncomingFile]);
+
+  const handleRefreshAll = useCallback(async () => {
+    setRefreshing(true);
+    setError(null);
+    await Promise.all([fetchScanners(), fetchBackends(), fetchHealth(), fetchWatcherStatus()]);
+    setRefreshing(false);
+    setStatusMsg("Refreshed scanners, engines, and server status");
+  }, [fetchScanners, fetchBackends, fetchHealth, fetchWatcherStatus]);
+
+  const handleClearWorkspace = useCallback(() => {
+    stopPoll();
+    setDroppedFile(null);
+    setDroppedFilePreview(null);
+    setLastScan({ imageUrl: null, filename: null });
+    setOcrText("");
+    setOcrJobId(null);
+    setOcrStatus("idle");
+    setLastResultData(null);
+    setOcrResult(null);
+    setSavedToDepot(false);
+    setError(null);
+    setStatusMsg(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  }, [stopPoll, setLastScan, setOcrText, setOcrJobId, setOcrStatus, setOcrResult]);
+
+  const handleSaveToDepot = useCallback(async () => {
+    if (!ocrText.trim()) return;
+    setSavingToDepot(true);
+    setError(null);
+    try {
+      const title = droppedFile?.name || lastScan.filename || `OCR Capture ${new Date().toLocaleTimeString()}`;
+      const res = await fetch("/api/corpus/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          source_path: lastScan.filename || droppedFile?.name || "dashboard-capture",
+          ocr_text: ocrText,
+          backend: lastResultData?.backend || effectiveBackend,
+          tags: ["dashboard", ocrMode],
+        }),
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Failed to save to Depot (${res.status})`);
+      }
+      setSavedToDepot(true);
+      setStatusMsg(`Saved "${title}" to Corpus Depot`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to save to Corpus Depot");
+    } finally {
+      setSavingToDepot(false);
+    }
+  }, [ocrText, droppedFile, lastScan.filename, lastResultData, effectiveBackend, ocrMode]);
+
+  const handleExportSearchablePdf = async () => {
+    if (!droppedFile || docToolBusy) return;
+    setError(null);
+    setDocToolBusy("pdf");
+    try {
+      const fd = new FormData();
+      fd.append("file", droppedFile);
+      fd.append("backend", effectiveBackend);
+      fd.append("title", droppedFile.name);
+      const res = await fetch("/api/export/searchable-pdf", { method: "POST", body: fd });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Searchable PDF failed (${res.status})`);
+      }
+      const mode = res.headers.get("X-OCR-Alignment-Mode") || "embedded";
+      const spans = res.headers.get("X-OCR-Aligned-Spans") || "0";
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${droppedFile.name.replace(/\.[^.]+$/, "")}-searchable.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setStatusMsg(`Downloaded searchable PDF (${mode}, ${spans} aligned spans)`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Searchable PDF export failed");
+    } finally {
+      setDocToolBusy(null);
+    }
+  };
+
+  const handleSplitSpread = async () => {
+    if (!droppedFile || docToolBusy) return;
+    setError(null);
+    setDocToolBusy("split");
+    try {
+      const fd = new FormData();
+      fd.append("file", droppedFile);
+      const res = await fetch("/api/image/split-spread", { method: "POST", body: fd });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Split spread failed (${res.status})`);
+      }
+      const data = await res.json();
+      setStatusMsg(`Split facing pages at x=${data.split_x} -> saved left & right pages in scans/splits/`);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Split spread failed");
+    } finally {
+      setDocToolBusy(null);
+    }
+  };
+
+  const handleCleanShadow = async () => {
+    if (!droppedFile || docToolBusy) return;
+    setError(null);
+    setDocToolBusy("shadow");
+    try {
+      const fd = new FormData();
+      fd.append("file", droppedFile);
+      const res = await fetch("/api/image/clean-shadow", { method: "POST", body: fd });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || `Shadow cleanup failed (${res.status})`);
+      }
+      const data = await res.json();
+      if (data.output_url) {
+        const imgRes = await fetch(data.output_url);
+        if (imgRes.ok) {
+          const blob = await imgRes.blob();
+          const cleanedFile = new File([blob], `clean-${droppedFile.name}`, { type: blob.type || "image/png" });
+          setDroppedFile(cleanedFile);
+        }
+      }
+      setStatusMsg("Normalized page lighting & removed gutter shadows");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Shadow cleanup failed");
+    } finally {
+      setDocToolBusy(null);
     }
   };
 
@@ -269,33 +456,21 @@ export function Dashboard() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const handleQuickScanOcr = async () => {
+  const handleQuickScanOcr = useCallback(async () => {
+    if (droppedFile) {
+      await runOcrOnFile(droppedFile);
+      return;
+    }
+
     setError(null);
     setStatusMsg(null);
+    setSavedToDepot(false);
     setScanning(true);
     setOcrStatus("processing");
     setOcrText("");
 
     try {
-      if (droppedFile) {
-        // Upload file
-        const formData = new FormData();
-        formData.append("file", droppedFile);
-        formData.append("ocr_mode", ocrMode);
-        formData.append("backend", effectiveBackend);
-        formData.append("math", String(mathMode));
-
-        const res = await fetch("/api/upload", { method: "POST", body: formData });
-        if (!res.ok) throw new Error("Upload failed");
-        const data = await res.json();
-        const jobId = data.job_id;
-        if (!jobId) throw new Error("No job ID returned");
-        setOcrJobId(jobId);
-        setLastOcrJobId(jobId);
-        setStatusMsg("Processing uploaded file with " + effectiveBackend + "...");
-        pollJob(jobId);
-      } else if (selectedScanner && scanners.length > 0) {
-        // Scan then OCR
+      if (selectedScanner && scanners.length > 0) {
         const scanForm = new FormData();
         scanForm.append("device_id", selectedScanner);
         scanForm.append("dpi", "300");
@@ -317,25 +492,79 @@ export function Dashboard() {
         ocrForm.append("math", String(mathMode));
 
         const ocrRes = await fetch("/api/ocr_scanned", { method: "POST", body: ocrForm });
-        if (!ocrRes.ok) throw new Error("OCR request failed");
+        if (!ocrRes.ok) {
+          const errData = await ocrRes.json().catch(() => ({}));
+          throw new Error(errData.detail || `OCR request failed (${ocrRes.status})`);
+        }
         const ocrData = await ocrRes.json();
         const jobId = ocrData.job_id;
         if (!jobId) throw new Error("No OCR job ID returned");
         setOcrJobId(jobId);
         setLastOcrJobId(jobId);
-        setStatusMsg("Scanning + OCR in progress with " + effectiveBackend + "...");
+        setStatusMsg(`Scanning + OCR in progress with ${effectiveBackend}...`);
         pollJob(jobId);
       } else {
         setScanning(false);
         setOcrStatus("idle");
-        setError("No scanner available and no file selected. Drop a file or connect a scanner.");
+        setError("No scanner available and no file selected. Drop a file, click Upload, or press Ctrl+V to paste.");
       }
     } catch (err: unknown) {
       setScanning(false);
       setOcrStatus("failed");
       setError(err instanceof Error ? err.message : "Unknown error");
     }
-  };
+  }, [
+    droppedFile,
+    runOcrOnFile,
+    selectedScanner,
+    scanners.length,
+    ocrMode,
+    effectiveBackend,
+    mathMode,
+    setOcrStatus,
+    setOcrText,
+    setLastScan,
+    setOcrJobId,
+    setLastOcrJobId,
+    pollJob,
+  ]);
+
+  // Global clipboard paste (Ctrl+V) and keyboard shortcuts (Ctrl+Enter, Esc)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            const ext = item.type.split("/")[1] || "png";
+            const named = new File([file], `clipboard-${Date.now()}.${ext}`, { type: item.type });
+            acceptIncomingFile(named, "Pasted screenshot");
+            return;
+          }
+        }
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !scanning) {
+        e.preventDefault();
+        void handleQuickScanOcr();
+      } else if (e.key === "Escape") {
+        setError(null);
+        setStatusMsg(null);
+      }
+    };
+
+    window.addEventListener("paste", onPaste);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [acceptIncomingFile, handleQuickScanOcr, scanning]);
 
   const handleQuickScanRaw = async () => {
     if (!selectedScanner || scanners.length === 0) {
@@ -413,7 +642,7 @@ export function Dashboard() {
           setStatusMsg("Photocopy sent to default printer");
         } else {
           window.open(imageUrl, "_blank");
-          setStatusMsg("Photocopy: opened print preview in browser");
+          setStatusMsg(printData.message || "Photocopy: opened print preview in browser");
         }
       }
       setScanning(false);
@@ -458,357 +687,207 @@ export function Dashboard() {
     URL.revokeObjectURL(url);
   };
 
-  const backendOk = backends.some((b) => b.available);
-
   return (
     <div data-testid="dashboard" className="space-y-6">
-      {/* Top KPI row */}
-      <div className="grid gap-4 md:grid-cols-4">
-        <Card className="border-slate-800 bg-slate-950/50 backdrop-blur-sm" data-testid="kpi-server">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium text-slate-200">Server</CardTitle>
-            <Server className="h-4 w-4 text-blue-500" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-lg font-bold text-white truncate">{health?.server || "ocr-mcp"}</div>
-            <p className="text-xs text-slate-400">{health?.version ? `v${health.version}` : "connecting..."}</p>
-          </CardContent>
-        </Card>
+      {/* Hidden file input shared by Hero Upload button and Drop Zone */}
+      <input ref={fileInputRef} type="file" accept="image/*,.pdf" className="hidden" onChange={handleFilePick} />
 
-        <Card className="border-slate-800 bg-slate-950/50 backdrop-blur-sm" data-testid="kpi-tools">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium text-slate-200">Tools</CardTitle>
-            <Cpu className="h-4 w-4 text-purple-500" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-white">{health?.tool_count ?? "—"}</div>
-            <p className="text-xs text-slate-400">MCP tools registered</p>
-          </CardContent>
-        </Card>
+      {/* Hero with Live Telemetry, Action Buttons, and Engine Controls */}
+      <DashboardHero
+        health={health}
+        backends={backends}
+        scanners={scanners}
+        selectedScanner={selectedScanner}
+        onSelectScanner={setSelectedScanner}
+        selectedBackend={selectedBackend}
+        effectiveBackend={effectiveBackend}
+        onSelectBackend={handleSelectBackend}
+        ocrMode={ocrMode}
+        onChangeOcrMode={setOcrMode}
+        mathMode={mathMode}
+        onChangeMathMode={setMathMode}
+        preservePhotocopyScan={preservePhotocopyScan}
+        onChangePreservePhotocopy={setPreservePhotocopyScan}
+        autoRunOnDrop={autoRunOnDrop}
+        onChangeAutoRunOnDrop={handleToggleAutoRun}
+        splitView={splitView}
+        onToggleSplitView={() => setSplitView((v) => !v)}
+        hasActiveImage={Boolean(activeImageUrl)}
+        hasDroppedFile={Boolean(droppedFile)}
+        hasWorkspaceContent={Boolean(activeImageUrl || ocrText || droppedFile)}
+        refreshing={refreshing}
+        scanning={scanning}
+        ocrJobId={ocrJobId}
+        ocrStatus={ocrStatus}
+        watcherActive={watcherActive}
+        watcherScans={watcherScans}
+        onUploadClick={() => fileInputRef.current?.click()}
+        onPasteClick={handlePasteFromClipboard}
+        onRefreshClick={handleRefreshAll}
+        onClearWorkspace={handleClearWorkspace}
+        onQuickScanOcr={handleQuickScanOcr}
+        onQuickScanRaw={handleQuickScanRaw}
+        onPhotocopy={handlePhotocopy}
+        onToggleWatcher={toggleWatcher}
+        onNavigate={navigate}
+      />
 
-        <Card className="border-slate-800 bg-slate-950/50 backdrop-blur-sm" data-testid="kpi-backends">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium text-slate-200">Backends</CardTitle>
-            <Activity className="h-4 w-4 text-emerald-500" />
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-bold text-white">
-              {backends.filter((b) => b.available).length}/{backends.length}
-            </div>
-            <p className="text-xs text-slate-400">Available / total</p>
-          </CardContent>
-        </Card>
-
-        <Card className="border-slate-800 bg-slate-950/50 backdrop-blur-sm" data-testid="kpi-jobs">
-          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-            <CardTitle className="text-sm font-medium text-slate-200">Status</CardTitle>
-            <div className="flex items-center gap-2">
-              <span
-                data-testid="backend-dot"
-                className={`relative flex h-2.5 w-2.5 ${backendOk ? "bg-green-500" : "bg-red-500"} rounded-full`}
-              >
-                <span
-                  className={`absolute inline-flex h-full w-full animate-ping rounded-full ${backendOk ? "bg-green-400" : "bg-red-400"} opacity-75`}
-                />
-              </span>
-              <span className="text-xs text-slate-300">{backendOk ? "Online" : "Offline"}</span>
-            </div>
-          </CardHeader>
-          <CardContent>
-            <div className="text-lg font-bold text-white">{ocrJobId ? "Active" : "Idle"}</div>
-            <p className="text-xs text-slate-400">{ocrJobId ? ocrStatus : "Waiting for input"}</p>
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* AI setup banner (fleet LLM onboarding; renders only when unconfigured) */}
+      {/* AI setup banner (renders only when unconfigured) */}
       <LlmOnboarding mode="banner" />
-
-      {/* Action Bar & Controls */}
-      <Card className="border-slate-800 bg-slate-950/60 backdrop-blur-md shadow-lg">
-        <CardContent className="p-4 space-y-3">
-          {/* Quick Engine Pills */}
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-slate-400 uppercase tracking-wider">Quick Engine:</span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {[
-                  { id: "indra-ocr", label: "Indra OCR", desc: "1M CPU ONNX (v1.1)", icon: Zap, color: "emerald" },
-                  { id: "auto", label: "Auto", desc: "Best available", icon: Sparkles, color: "blue" },
-                  { id: "tesseract", label: "Tesseract", desc: "CPU standard", icon: FileText, color: "slate" },
-                  { id: "mistral-ocr", label: "Mistral VL", desc: "Cloud / Layout", icon: Cpu, color: "purple" },
-                ].map((engine) => {
-                  const isSelected = selectedBackend === engine.id;
-                  const isAvail = engine.id === "auto" || backends.some((b) => b.name === engine.id && b.available);
-                  const Icon = engine.icon;
-
-                  return (
-                    <button
-                      key={engine.id}
-                      onClick={() => {
-                        setSelectedBackend(engine.id);
-                        localStorage.setItem(DEFAULT_BACKEND_KEY, engine.id);
-                      }}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-all ${
-                        isSelected
-                          ? "bg-blue-600 border-blue-500 text-white shadow-md ring-1 ring-blue-400/40"
-                          : "bg-slate-900/80 border-slate-800 text-slate-300 hover:bg-slate-850 hover:border-slate-700"
-                      }`}
-                      title={`${engine.label}: ${engine.desc} ${isAvail ? "(Ready)" : "(Not installed)"}`}
-                    >
-                      <Icon className={`w-3.5 h-3.5 ${isSelected ? "text-white" : "text-slate-400"}`} />
-                      <span>{engine.label}</span>
-                      <span className={`w-1.5 h-1.5 rounded-full ${isAvail ? "bg-emerald-400" : "bg-amber-500"}`} />
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Mode & Features Switches */}
-            <div className="flex flex-wrap items-center gap-3">
-              {/* Markdown vs Plain Text */}
-              <div className="flex items-center bg-slate-900 border border-slate-800 rounded-lg p-0.5 text-xs">
-                <button
-                  onClick={() => setOcrMode("markdown")}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-all ${
-                    ocrMode === "markdown" ? "bg-slate-800 text-white shadow-sm" : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  Markdown
-                </button>
-                <button
-                  onClick={() => setOcrMode("text")}
-                  className={`px-2.5 py-1 rounded-md font-medium transition-all ${
-                    ocrMode === "text" ? "bg-slate-800 text-white shadow-sm" : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  Plain Text
-                </button>
-              </div>
-
-              {/* Math Mode Toggle */}
-              <label
-                className={`inline-flex items-center gap-1.5 text-xs font-medium cursor-pointer px-2.5 py-1 rounded-lg border transition-all ${
-                  mathMode
-                    ? "bg-amber-950/40 border-amber-700/60 text-amber-300 shadow-sm"
-                    : "bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-300"
-                }`}
-                title="Enable math formula recognition ($...$ / LaTeX)"
-              >
-                <input
-                  type="checkbox"
-                  checked={mathMode}
-                  onChange={(e) => setMathMode(e.target.checked)}
-                  className="rounded bg-slate-950 border-slate-700 text-amber-500 focus:ring-amber-500 h-3.5 w-3.5"
-                />
-                <span>Math Mode ($)</span>
-              </label>
-
-              {/* Split View Toggle (when document is present) */}
-              {activeImageUrl && (
-                <button
-                  onClick={() => setSplitView((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-800 bg-slate-900 text-xs text-slate-300 hover:bg-slate-850 hover:text-white transition-all"
-                  title="Toggle Split-Screen vs Stacked Layout"
-                >
-                  {splitView ? (
-                    <Rows3 className="w-3.5 h-3.5 text-blue-400" />
-                  ) : (
-                    <Columns2 className="w-3.5 h-3.5 text-blue-400" />
-                  )}
-                  <span>{splitView ? "Stacked View" : "Split View"}</span>
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Primary Action Controls */}
-          <div className="flex flex-wrap items-end gap-3 pt-1">
-            {/* Scanner selector */}
-            <div className="min-w-[180px] flex-1">
-              <label className="text-xs font-medium text-slate-400 mb-1 block">Hardware Scanner</label>
-              <select
-                value={selectedScanner}
-                onChange={(e) => setSelectedScanner(e.target.value)}
-                className="w-full rounded-md border-0 py-2 pl-3 pr-8 bg-slate-900 text-slate-100 ring-1 ring-inset ring-slate-800 focus:ring-2 focus:ring-blue-600 text-xs"
-                title="Select scanner"
-                data-testid="scanner-select"
-              >
-                {scanners.length === 0 && <option value="">No scanner detected</option>}
-                {scanners.map((s) => (
-                  <option key={s.device_id} value={s.device_id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Backend full dropdown */}
-            <div className="min-w-[180px] flex-1">
-              <label className="text-xs font-medium text-slate-400 mb-1 block">Backend Engine</label>
-              <select
-                value={selectedBackend}
-                onChange={(e) => {
-                  setSelectedBackend(e.target.value);
-                  localStorage.setItem(DEFAULT_BACKEND_KEY, e.target.value);
-                }}
-                className="w-full rounded-md border-0 py-2 pl-3 pr-8 bg-slate-900 text-slate-100 ring-1 ring-inset ring-slate-800 focus:ring-2 focus:ring-purple-600 text-xs"
-                title="Select OCR backend"
-                data-testid="backend-select"
-              >
-                <option value="auto">Auto (best available)</option>
-                {backends.map((b) => (
-                  <option key={b.name} value={b.name}>
-                    {b.name}
-                    {b.available ? "" : " (offline)"}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {/* Quick Scan button */}
-            <button
-              onClick={handleQuickScanOcr}
-              disabled={scanning}
-              data-testid="quick-scan-ocr"
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-5 py-2 text-xs sm:text-sm font-semibold transition-all shadow-md hover:shadow-blue-600/20"
-            >
-              {scanning ? <Loader2 className="h-4 w-4 animate-spin" /> : <ScanLine className="h-4 w-4" />}
-              {scanning ? "Processing..." : droppedFile ? "OCR Document" : "Quick Scan & OCR"}
-            </button>
-
-            {/* Quick Scan (Raw) button */}
-            <button
-              onClick={handleQuickScanRaw}
-              disabled={scanning || scanners.length === 0}
-              data-testid="quick-scan-raw"
-              title="Perform raw scan and open in Raw Scan Viewer"
-              className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-4 py-2 text-xs sm:text-sm font-semibold transition-all shadow-md"
-            >
-              <Scan className="h-4 w-4" />
-              Raw Scan
-            </button>
-
-            {/* Photocopy button */}
-            <button
-              onClick={handlePhotocopy}
-              disabled={scanning || scanners.length === 0}
-              data-testid="photocopy-btn"
-              title="Photocopy: Scan page via WIA and print immediately"
-              className="inline-flex items-center gap-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 disabled:cursor-not-allowed text-white px-4 py-2 text-xs sm:text-sm font-semibold transition-all shadow-md"
-            >
-              <Printer className="h-4 w-4" />
-              Photocopy
-            </button>
-
-            {/* Preserve photocopy toggle */}
-            <label
-              className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-400 cursor-pointer select-none border border-slate-800 bg-slate-900/60 px-2.5 py-2 rounded-md"
-              title="Save photocopy image in Depot scans directory"
-            >
-              <input
-                type="checkbox"
-                checked={preservePhotocopyScan}
-                onChange={(e) => setPreservePhotocopyScan(e.target.checked)}
-                className="rounded bg-slate-950 border-slate-700 text-amber-500 focus:ring-amber-500 h-3.5 w-3.5"
-              />
-              <span>Keep in Depot</span>
-            </label>
-
-            {/* Auto-scan watcher toggle */}
-            <button
-              onClick={toggleWatcher}
-              disabled={scanners.length === 0}
-              data-testid="auto-scan-toggle"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
-                watcherActive
-                  ? "border-emerald-600 bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600/30"
-                  : "border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
-              } disabled:opacity-30 disabled:cursor-not-allowed`}
-              title={watcherActive ? `Auto-scan active (${watcherScans} triggered)` : "Auto-scan: watch for documents"}
-            >
-              {watcherActive ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
-              {watcherActive ? `Watching (${watcherScans})` : "Auto-Scan"}
-            </button>
-          </div>
-        </CardContent>
-      </Card>
 
       {/* Processing indicator */}
       {scanning && (
-        <div className="flex items-center gap-3 rounded-lg border border-blue-800 bg-blue-950/30 p-4 shadow-lg animate-pulse">
-          <Loader2 className="h-5 w-5 animate-spin text-blue-400 shrink-0" />
+        <div className="flex items-center gap-3 rounded-xl border border-blue-800 bg-blue-950/30 p-4 shadow-lg animate-pulse">
+          <Loader2 className="h-5 w-5 shrink-0 animate-spin text-blue-400" />
           <div className="flex flex-col">
             <span className="text-sm font-semibold text-blue-200">{statusMsg || "Processing OCR..."}</span>
-            <span className="text-xs text-blue-400">Running on engine: {effectiveBackend}</span>
+            <span className="text-xs text-blue-300">Running on engine: {effectiveBackend}</span>
           </div>
+        </div>
+      )}
+
+      {/* Status Toast (non-scanning feedback) */}
+      {!scanning && statusMsg && (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-800/80 bg-emerald-950/25 p-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <span className="text-sm text-emerald-200">{statusMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusMsg(null)}
+            className="rounded p-1 text-emerald-300 hover:bg-emerald-900/40 hover:text-white"
+            aria-label="Dismiss status"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
       {/* Error Message */}
       {error && (
-        <div className="flex items-center gap-2 rounded-lg border border-red-800 bg-red-950/25 p-3.5">
-          <XCircle className="h-4 w-4 text-red-400 shrink-0" />
-          <span className="text-xs sm:text-sm text-red-300">{error}</span>
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-red-800 bg-red-950/25 p-3.5">
+          <div className="flex items-center gap-2">
+            <XCircle className="h-4 w-4 shrink-0 text-red-400" />
+            <span className="text-sm text-red-200">{error}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="rounded p-1 text-red-300 hover:bg-red-900/40 hover:text-white"
+            aria-label="Dismiss error"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
       )}
 
       {/* Document Workspace (Split or Stacked View) */}
       {activeImageUrl ? (
         <div className={`grid gap-6 ${splitView ? "lg:grid-cols-2" : "grid-cols-1"}`}>
-          {/* Document Preview Pane */}
-          <Card className="border-slate-800 bg-slate-900/60 backdrop-blur-md overflow-hidden flex flex-col shadow-xl">
-            <CardHeader className="flex flex-row items-center justify-between p-3.5 border-b border-slate-800 bg-slate-950/40">
+          <Card className="flex flex-col overflow-hidden border-slate-800 bg-slate-900/60 shadow-xl backdrop-blur-md">
+            <CardHeader className="flex flex-row items-center justify-between border-b border-slate-800 bg-slate-950/40 p-3.5">
               <div className="flex items-center gap-2">
-                <Scan className="w-4 h-4 text-emerald-400" />
-                <span className="text-xs sm:text-sm font-semibold text-slate-100 truncate max-w-[200px]">
+                <Scan className="h-4 w-4 text-emerald-400" />
+                <span className="max-w-[200px] truncate text-sm font-semibold text-slate-100">
                   {droppedFile ? droppedFile.name : lastScan.filename || "Scanned Document"}
                 </span>
                 {droppedFile && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 font-mono">
+                  <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-slate-300">
                     {(droppedFile.size / 1024).toFixed(0)} KB
                   </span>
                 )}
               </div>
 
-              {/* Image Toolbar */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {droppedFile && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleExportSearchablePdf()}
+                      disabled={docToolBusy !== null}
+                      data-testid="export-searchable-pdf-btn"
+                      title="Generate word/block-aligned searchable PDF"
+                      className="inline-flex items-center gap-1 rounded border border-blue-800/70 bg-blue-950/40 px-2 py-1 text-[11px] font-medium text-blue-200 hover:bg-blue-900/50 disabled:opacity-40"
+                    >
+                      {docToolBusy === "pdf" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <FileDown className="h-3 w-3" />
+                      )}
+                      <span>Searchable PDF</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleSplitSpread()}
+                      disabled={docToolBusy !== null}
+                      data-testid="split-spread-btn"
+                      title="Split 2-page book spread along spine gutter"
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      {docToolBusy === "split" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Columns2 className="h-3 w-3" />
+                      )}
+                      <span>Split Spread</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCleanShadow()}
+                      disabled={docToolBusy !== null}
+                      data-testid="clean-shadow-btn"
+                      title="Normalize uneven book-spine lighting & gutter shadows"
+                      className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+                    >
+                      {docToolBusy === "shadow" ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sun className="h-3 w-3" />
+                      )}
+                      <span>Clean Shadow</span>
+                    </button>
+                  </>
+                )}
                 <button
+                  type="button"
                   onClick={() => setZoomLevel((z) => Math.max(50, z - 25))}
-                  className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+                  className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
                   title="Zoom Out"
                 >
-                  <ZoomOut className="w-3.5 h-3.5" />
+                  <ZoomOut className="h-3.5 w-3.5" />
                 </button>
-                <span className="text-[11px] font-mono text-slate-400 px-1">{zoomLevel}%</span>
+                <span className="px-1 font-mono text-xs text-slate-300">{zoomLevel}%</span>
                 <button
+                  type="button"
                   onClick={() => setZoomLevel((z) => Math.min(250, z + 25))}
-                  className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+                  className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
                   title="Zoom In"
                 >
-                  <ZoomIn className="w-3.5 h-3.5" />
+                  <ZoomIn className="h-3.5 w-3.5" />
                 </button>
                 <button
+                  type="button"
                   onClick={() => setZoomLevel(100)}
-                  className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200"
+                  className="rounded p-1 text-slate-300 hover:bg-slate-800 hover:text-white"
                   title="Reset Zoom"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="h-3.5 w-3.5" />
                 </button>
                 {droppedFile && (
                   <button
+                    type="button"
                     onClick={handleClearDroppedFile}
-                    className="p-1 rounded hover:bg-slate-800 text-red-400 hover:text-red-300 ml-1"
+                    className="ml-1 rounded p-1 text-red-400 hover:bg-slate-800 hover:text-red-300"
                     title="Remove file"
                   >
-                    <X className="w-3.5 h-3.5" />
+                    <X className="h-3.5 w-3.5" />
                   </button>
                 )}
               </div>
             </CardHeader>
 
-            <CardContent className="p-0 flex-1 flex items-center justify-center bg-slate-950/80 min-h-[380px] max-h-[600px] overflow-auto">
+            <CardContent className="flex max-h-[600px] min-h-[380px] flex-1 items-center justify-center overflow-auto bg-slate-950/80 p-0">
               <img
                 src={activeImageUrl}
                 alt="Document preview"
@@ -818,7 +897,6 @@ export function Dashboard() {
             </CardContent>
           </Card>
 
-          {/* OCR Result Pane */}
           <div className="flex flex-col">
             <OcrResultPanel
               text={ocrText}
@@ -829,11 +907,13 @@ export function Dashboard() {
               onCopyText={handleCopy}
               onDownloadTxt={handleDownloadTxt}
               onDownloadMd={handleDownloadMd}
+              onSaveToDepot={handleSaveToDepot}
+              savingToDepot={savingToDepot}
+              savedToDepot={savedToDepot}
             />
           </div>
         </div>
       ) : (
-        /* Empty State & Upload Drop Zone */
         <div className="space-y-6">
           <button
             type="button"
@@ -845,26 +925,24 @@ export function Dashboard() {
             onDragLeave={() => setDragOver(false)}
             onDrop={handleDrop}
             onClick={() => fileInputRef.current?.click()}
-            className={`flex w-full flex-col items-center justify-center rounded-2xl border-2 border-dashed p-12 cursor-pointer transition-all ${
+            className={`flex w-full cursor-pointer flex-col items-center justify-center rounded-2xl border-2 border-dashed p-12 transition-all ${
               dragOver
                 ? "border-blue-500 bg-blue-500/10 shadow-lg shadow-blue-500/10"
                 : "border-slate-800 bg-slate-950/50 hover:border-slate-600 hover:bg-slate-900/30"
             }`}
           >
-            <input ref={fileInputRef} type="file" accept="image/*,.pdf" className="hidden" onChange={handleFilePick} />
-            <div className="p-4 rounded-full bg-slate-900 border border-slate-800 mb-4 shadow-inner">
+            <div className="mb-4 rounded-full border border-slate-800 bg-slate-900 p-4 shadow-inner">
               <Upload className="h-8 w-8 text-blue-400" />
             </div>
-            <p className="text-base font-semibold text-slate-200">
+            <p className="text-base font-semibold text-slate-100">
               {droppedFile ? droppedFile.name : "Drop an image or PDF document here, or click to browse"}
             </p>
-            <p className="text-xs text-slate-400 mt-1.5 max-w-md text-center">
+            <p className="mt-1.5 max-w-md text-center text-sm text-slate-400">
               Supports PNG, JPG, TIFF, and multi-page PDFs. Fast on-device parsing via Indra OCR 1.1 or auto-selected
               engine.
             </p>
           </button>
 
-          {/* If OCR text was previously preserved, show result panel */}
           {ocrText && (
             <OcrResultPanel
               text={ocrText}
@@ -875,6 +953,9 @@ export function Dashboard() {
               onCopyText={handleCopy}
               onDownloadTxt={handleDownloadTxt}
               onDownloadMd={handleDownloadMd}
+              onSaveToDepot={handleSaveToDepot}
+              savingToDepot={savingToDepot}
+              savedToDepot={savedToDepot}
             />
           )}
         </div>
@@ -882,15 +963,16 @@ export function Dashboard() {
 
       {/* Recent Activity Strip */}
       {ocrJobId && (
-        <div className="flex items-center justify-between p-3 rounded-lg border border-slate-800 bg-slate-950/40 text-xs text-slate-400">
+        <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-slate-950/40 p-3 text-sm text-slate-300">
           <div className="flex items-center gap-2">
-            <RefreshCw className="h-3.5 w-3.5 text-blue-400" />
+            <RefreshCw className="h-4 w-4 text-blue-400" />
             <span>Latest Job:</span>
-            <span className="font-mono text-slate-300 font-semibold">{ocrJobId}</span>
+            <span className="font-mono font-semibold text-slate-100">{ocrJobId}</span>
           </div>
           <button
+            type="button"
             onClick={() => navigate("/status")}
-            className="text-blue-400 hover:text-blue-300 hover:underline flex items-center gap-1"
+            className="flex items-center gap-1 text-blue-400 hover:text-blue-300 hover:underline"
           >
             <span>View activity logs</span>
             <span>&rarr;</span>
