@@ -195,14 +195,257 @@ async def preprocess_image(
 
 
 async def deskew_image(image_path: str, method: str = "auto") -> dict[str, Any]:
-    """Placeholder for deskewing logic."""
-    return {
-        "success": True,
-        "operation": "deskew",
-        "message": "Deskewing not fully implemented",
-    }
+    """Detect skew angle via OpenCV minAreaRect and deskew the image if skew >= 0.5 deg."""
+    try:
+        import cv2
+        import numpy as np
+
+        src = Path(image_path)
+        if not src.exists():
+            return ErrorHandler.create_error(
+                "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
+            ).to_dict()
+
+        image = cv2.imread(str(src))
+        if image is None:
+            return ErrorHandler.create_error(
+                "PROCESSING_FAILED", message_override=f"Could not decode image: {image_path}"
+            ).to_dict()
+
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        coords = np.column_stack(np.where(thresh > 0))
+
+        angle = 0.0
+        if len(coords) > 20:
+            raw_angle = float(cv2.minAreaRect(coords)[-1])
+            angle = -(90.0 + raw_angle) if raw_angle < -45.0 else -raw_angle
+            if abs(angle) > 45.0:
+                angle = 0.0
+
+        out_path = src.with_name(f"{src.stem}_deskewed{src.suffix or '.png'}")
+        if abs(angle) >= 0.5:
+            h, w = image.shape[:2]
+            center = (w // 2, h // 2)
+            matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+            deskewed = cv2.warpAffine(
+                image,
+                matrix,
+                (w, h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            cv2.imwrite(str(out_path), deskewed)
+            applied = True
+        else:
+            cv2.imwrite(str(out_path), image)
+            applied = False
+
+        return {
+            "success": True,
+            "operation": "deskew",
+            "method": method,
+            "detected_angle_deg": round(angle, 2),
+            "deskew_applied": applied,
+            "source_path": str(src),
+            "output_path": str(out_path),
+            "message": (
+                f"Deskewed by {angle:.2f} deg -> {out_path.name}"
+                if applied
+                else f"Skew below 0.5 deg ({angle:.2f} deg); saved copy -> {out_path.name}"
+            ),
+        }
+    except Exception as e:
+        return ErrorHandler.handle_exception(e, context=f"deskew_image_{image_path}")
 
 
 async def rotate_image(image_path: str, angle: float, auto_rotate: bool = False) -> dict[str, Any]:
-    """Placeholder for rotation logic."""
-    return {"success": True, "operation": "rotate", "angle": angle}
+    """Rotate an image clockwise by `angle` degrees and save alongside the source."""
+    try:
+        src = Path(image_path)
+        if not src.exists():
+            return ErrorHandler.create_error(
+                "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
+            ).to_dict()
+
+        from PIL import Image
+
+        out_path = src.with_name(f"{src.stem}_rotated{src.suffix or '.png'}")
+        with Image.open(src) as img:
+            rotated = img.rotate(-float(angle), expand=True)
+            rotated.save(out_path)
+
+        return {
+            "success": True,
+            "operation": "rotate",
+            "angle": angle,
+            "source_path": str(src),
+            "output_path": str(out_path),
+            "message": f"Rotated image by {angle} degrees -> {out_path.name}",
+        }
+    except Exception as e:
+        return ErrorHandler.handle_exception(e, context=f"rotate_image_{image_path}")
+
+
+async def split_facing_pages(
+    image_path: str,
+    output_dir: str | None = None,
+    gutter_search_ratio: float = 0.2,
+    trim_margin_px: int = 4,
+) -> dict[str, Any]:
+    """Split a two-page book spread along the detected center spine/gutter trough."""
+    try:
+        import cv2
+        import numpy as np
+
+        src = Path(image_path)
+        if not src.exists():
+            return ErrorHandler.create_error(
+                "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
+            ).to_dict()
+
+        image = cv2.imread(str(src))
+        if image is None:
+            return ErrorHandler.create_error(
+                "PROCESSING_FAILED", message_override=f"Could not decode image: {image_path}"
+            ).to_dict()
+
+        h, w = image.shape[:2]
+        if w < 100:
+            return ErrorHandler.create_error(
+                "PARAMETERS_INVALID", message_override="Image too narrow to split as a facing-page spread"
+            ).to_dict()
+
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        band_half = max(10, int(w * max(0.05, min(0.45, gutter_search_ratio)) / 2.0))
+        cx = w // 2
+        band_start = max(10, cx - band_half)
+        band_end = min(w - 10, cx + band_half)
+
+        col_means = gray[:, band_start:band_end].mean(axis=0).astype(np.float32)
+        kernel_w = min(15, max(3, len(col_means) // 5))
+        smoothed = np.convolve(col_means, np.ones(kernel_w, dtype=np.float32) / kernel_w, mode="same")
+        split_x = band_start + int(np.argmin(smoothed))
+
+        margin = max(0, int(trim_margin_px))
+        left_img = image[:, : max(1, split_x - margin)]
+        right_img = image[:, min(w - 1, split_x + margin) :]
+
+        dest_dir = Path(output_dir) if output_dir else src.parent
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        ext = src.suffix or ".png"
+        left_path = dest_dir / f"{src.stem}_left{ext}"
+        right_path = dest_dir / f"{src.stem}_right{ext}"
+
+        cv2.imwrite(str(left_path), left_img)
+        cv2.imwrite(str(right_path), right_img)
+
+        return {
+            "success": True,
+            "operation": "split_facing_pages",
+            "source_path": str(src),
+            "split_x": split_x,
+            "image_size": [w, h],
+            "left_path": str(left_path),
+            "right_path": str(right_path),
+            "left_size": [left_img.shape[1], left_img.shape[0]],
+            "right_size": [right_img.shape[1], right_img.shape[0]],
+            "message": f"Split spread at x={split_x} -> {left_path.name}, {right_path.name}",
+        }
+    except Exception as e:
+        return ErrorHandler.handle_exception(e, context=f"split_facing_pages_{image_path}")
+
+
+async def remove_gutter_shadow(
+    image_path: str,
+    output_path: str | None = None,
+    kernel_size: int = 21,
+) -> dict[str, Any]:
+    """Normalize uneven book-spine / camera illumination via morphological background division."""
+    try:
+        import cv2
+        import numpy as np
+
+        src = Path(image_path)
+        if not src.exists():
+            return ErrorHandler.create_error(
+                "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
+            ).to_dict()
+
+        image = cv2.imread(str(src))
+        if image is None:
+            return ErrorHandler.create_error(
+                "PROCESSING_FAILED", message_override=f"Could not decode image: {image_path}"
+            ).to_dict()
+
+        k = int(kernel_size)
+        if k < 5:
+            k = 5
+        if k % 2 == 0:
+            k += 1
+
+        dilate_kernel = np.ones((7, 7), np.uint8)
+        channels = cv2.split(image)
+        cleaned_channels = []
+        for ch in channels:
+            dilated = cv2.dilate(ch, dilate_kernel)
+            bg = cv2.medianBlur(dilated, k)
+            diff = 255 - cv2.absdiff(ch, bg)
+            norm = cv2.normalize(diff, None, alpha=0, beta=255, norm_type=cv2.NORM_MINMAX, dtype=cv2.CV_8UC1)
+            cleaned_channels.append(norm)
+
+        cleaned = cv2.merge(cleaned_channels)
+        out = Path(output_path) if output_path else src.with_name(f"{src.stem}_clean{src.suffix or '.png'}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out), cleaned)
+
+        return {
+            "success": True,
+            "operation": "remove_gutter_shadow",
+            "source_path": str(src),
+            "output_path": str(out),
+            "kernel_size": k,
+            "message": f"Normalized page illumination & gutter shadows -> {out.name}",
+        }
+    except Exception as e:
+        return ErrorHandler.handle_exception(e, context=f"remove_gutter_shadow_{image_path}")
+
+
+async def is_blank_page(image_path: str, ink_threshold: float = 0.005) -> dict[str, Any]:
+    """Detect whether a scanned page image is effectively blank using foreground ink ratio and variance."""
+    try:
+        import cv2
+        import numpy as np
+
+        src = Path(image_path)
+        if not src.exists():
+            return ErrorHandler.create_error(
+                "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
+            ).to_dict()
+
+        gray = cv2.imread(str(src), cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            return ErrorHandler.create_error(
+                "PROCESSING_FAILED", message_override=f"Could not decode image: {image_path}"
+            ).to_dict()
+
+        variance = float(np.var(gray))
+        # Dark foreground pixels significantly below page median brightness
+        median_val = float(np.median(gray))
+        dark_mask = gray < max(30.0, median_val - 35.0)
+        ink_ratio = float(np.mean(dark_mask))
+        blank = ink_ratio < float(ink_threshold) or variance < 15.0
+
+        return {
+            "success": True,
+            "operation": "is_blank_page",
+            "source_path": str(src),
+            "is_blank": blank,
+            "ink_ratio": round(ink_ratio, 6),
+            "variance": round(variance, 2),
+            "ink_threshold": ink_threshold,
+            "message": f"{'Blank' if blank else 'Non-blank'} page (ink={ink_ratio:.4%}, var={variance:.1f})",
+        }
+    except Exception as e:
+        return ErrorHandler.handle_exception(e, context=f"is_blank_page_{image_path}")

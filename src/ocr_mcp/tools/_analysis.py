@@ -629,34 +629,56 @@ def _classify_text_region(region, image):
         return "text_block"
 
 
+def _count_line_bands(projection, min_strength: float) -> int:
+    """Count distinct contiguous line bands along a 1D morphological projection."""
+    in_band = False
+    count = 0
+    for val in projection:
+        if val >= min_strength:
+            if not in_band:
+                count += 1
+                in_band = True
+        else:
+            in_band = False
+    return count
+
+
 def _detect_tables(image):
-    """Detect table structures in the image."""
-    # Simple table detection using line detection
-    # This is a placeholder - real table detection would use more sophisticated methods
+    """Detect table structures in the image and estimate row/col counts from grid lines."""
     tables = []
 
-    # Look for horizontal and vertical lines
     horizontal_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (40, 1))
     vertical_kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (1, 40))
 
     horizontal_lines = cv2.morphologyEx(image, cv2.MORPH_OPEN, horizontal_kernel)
     vertical_lines = cv2.morphologyEx(image, cv2.MORPH_OPEN, vertical_kernel)
 
-    # Combine lines
     table_mask = cv2.add(horizontal_lines, vertical_lines)
-
-    # Find table regions
     contours, _ = cv2.findContours(table_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
-        if w > 100 and h > 50:  # Reasonable table size
+        if w > 100 and h > 50:
+            roi_h = horizontal_lines[y : y + h, x : x + w]
+            roi_v = vertical_lines[y : y + h, x : x + w]
+
+            # A valid row separator spans at least 25% of table width; col separator 25% of height
+            h_line_count = _count_line_bands((roi_h > 0).sum(axis=1), max(10.0, w * 0.25))
+            v_line_count = _count_line_bands((roi_v > 0).sum(axis=0), max(10.0, h * 0.25))
+
+            rows = max(1, h_line_count - 1) if h_line_count >= 2 else max(1, h_line_count)
+            cols = max(1, v_line_count - 1) if v_line_count >= 2 else max(1, v_line_count)
+            has_grid = h_line_count >= 2 and v_line_count >= 2
+            confidence = 0.85 if has_grid else 0.55
+
             tables.append(
                 {
                     "bbox": [x, y, x + w, y + h],
-                    "rows": 3,  # Placeholder
-                    "cols": 4,  # Placeholder
-                    "confidence": 0.7,
+                    "rows": rows,
+                    "cols": cols,
+                    "horizontal_lines": h_line_count,
+                    "vertical_lines": v_line_count,
+                    "confidence": confidence,
                 }
             )
 
@@ -968,9 +990,12 @@ def _determine_reading_order(text_blocks, image_size):
 
 def _group_into_sections(reading_order):
     """Group text blocks into logical sections."""
-    sections = []
+    if not reading_order:
+        return []
+
+    max_x = max((block.get("bbox", [0, 0, 100, 100])[2] for block in reading_order), default=1000)
+    img_width = max(max_x, 1)
     current_section = []
-    img_width = 1000  # Placeholder
 
     for block in reading_order:
         bbox = block.get("bbox", [0, 0, 100, 100])
@@ -987,16 +1012,13 @@ def _group_into_sections(reading_order):
         block["column"] = column
         current_section.append(block)
 
-        if current_section:
-            sections.append(
-                {
-                    "section_number": 1,
-                    "blocks": current_section,
-                    "estimated_type": "main_content",
-                }
-            )
-
-    return sections
+    return [
+        {
+            "section_number": 1,
+            "blocks": current_section,
+            "estimated_type": "main_content",
+        }
+    ]
 
 
 def _estimate_columns(reading_order):

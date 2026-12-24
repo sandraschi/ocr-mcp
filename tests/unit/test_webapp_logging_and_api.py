@@ -126,7 +126,7 @@ def test_ocr_selection_missing_file_returns_404(webapp_module, monkeypatch, tmp_
 
 
 def test_ocr_selection_starts_job_demo_path(webapp_module, monkeypatch, tmp_path: Path):
-    """POST succeeds; OCR runs on demo path when no backends are available."""
+    """POST returns 503 when no backends exist and demo_mode is False, and 200 only when demo_mode is True."""
     from fastapi.testclient import TestClient
 
     from backend.app import app
@@ -144,17 +144,23 @@ def test_ocr_selection_starts_job_demo_path(webapp_module, monkeypatch, tmp_path
     )
 
     client = TestClient(app)
-    r = client.post(
-        "/api/ocr_selection",
-        data={
-            "filename": fn,
-            "x": 5,
-            "y": 5,
-            "width": 20,
-            "height": 15,
-            "backend": "auto",
-        },
-    )
+    payload = {
+        "filename": fn,
+        "x": 5,
+        "y": 5,
+        "width": 20,
+        "height": 15,
+        "backend": "auto",
+    }
+
+    # No silent demo fallback when demo_mode is False
+    monkeypatch.setattr(webapp_module, "demo_mode", False)
+    r_503 = client.post("/api/ocr_selection", data=payload)
+    assert r_503.status_code == 503, r_503.text
+
+    # Explicit demo_mode=True still allows the demo path
+    monkeypatch.setattr(webapp_module, "demo_mode", True)
+    r = client.post("/api/ocr_selection", data=payload)
     assert r.status_code == 200, r.text
     body = r.json()
     assert body.get("status") == "processing"

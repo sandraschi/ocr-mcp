@@ -551,11 +551,21 @@ async def upload_file(
             "error": None,
         }
 
-        # Use real OCR when backend_manager available, else demo
+        # Use real OCR when backend_manager is available; only use demo if explicitly enabled
         if backend_manager and backend_manager.get_available_backends():
             background_tasks.add_task(process_file_background, job_id, temp_file_path, ocr_mode, backend, math=math)
-        else:
+        elif demo_mode:
             background_tasks.add_task(process_file_demo, job_id, temp_file_path, file.filename, ocr_mode, backend)
+        else:
+            processing_jobs.pop(job_id, None)
+            try:
+                os.unlink(temp_file_path)
+            except OSError:
+                logger.debug("suppressed OSError cleaning temp upload", exc_info=True)
+            raise HTTPException(
+                status_code=503,
+                detail="No OCR backends are currently available. Check Status or Settings to enable a backend.",
+            )
 
         return {"job_id": job_id, "status": "processing"}
 
@@ -619,11 +629,22 @@ async def process_batch(
             "error": None,
         }
 
-        # Use real OCR when backend_manager available, else demo
+        # Use real OCR when backend_manager is available; only use demo if explicitly enabled
         if backend_manager and backend_manager.get_available_backends():
             background_tasks.add_task(process_batch_background, job_id, file_paths, ocr_mode, backend)
-        else:
+        elif demo_mode:
             background_tasks.add_task(process_batch_demo, job_id, file_paths, filenames, ocr_mode, backend)
+        else:
+            processing_jobs.pop(job_id, None)
+            for p in file_paths:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    logger.debug("suppressed OSError cleaning batch upload", exc_info=True)
+            raise HTTPException(
+                status_code=503,
+                detail="No OCR backends are currently available. Check Status or Settings to enable a backend.",
+            )
 
         return {"job_id": job_id, "status": "processing", "file_count": len(files)}
 
@@ -657,6 +678,11 @@ async def get_backends():
                     "name": "mistral-ocr",
                     "available": True,
                     "description": "Mistral OCR API — 94.9% accuracy",
+                },
+                {
+                    "name": "deepseek-api",
+                    "available": True,
+                    "description": "DeepSeek OCR API. Page text for PDF, Word, PowerPoint, and images.",
                 },
                 {"name": "got-ocr", "available": True, "description": "GOT-OCR2.0 — fast, lean"},
                 {
@@ -1380,6 +1406,387 @@ async def export_results(data: dict[str, Any]):
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+@app.post("/api/export/docx")
+async def export_docx_endpoint(payload: dict[str, Any]):
+    """Generate and stream a formatted .docx document from OCR Markdown/text."""
+    text = str(payload.get("text") or "")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="No text provided for DOCX export")
+    title = str(payload.get("title") or "").strip() or None
+    filename = str(payload.get("filename") or f"ocr-export-{uuid.uuid4().hex[:8]}").removesuffix(".docx")
+
+    from fastapi.responses import Response
+
+    from ocr_mcp.tools._conversion import build_docx_bytes
+
+    data = build_docx_bytes(text, title=title)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{filename}.docx"'},
+    )
+
+
+@app.post("/api/export/xlsx")
+async def export_xlsx_endpoint(payload: dict[str, Any]):
+    """Generate and stream an .xlsx workbook (extracted Markdown tables or structured lines)."""
+    text = str(payload.get("text") or "")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="No text provided for XLSX export")
+    title = str(payload.get("title") or "").strip() or None
+    filename = str(payload.get("filename") or f"ocr-export-{uuid.uuid4().hex[:8]}").removesuffix(".xlsx")
+
+    from fastapi.responses import Response
+
+    from ocr_mcp.tools._conversion import build_xlsx_bytes
+
+    data = build_xlsx_bytes(text, title=title)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}.xlsx"'},
+    )
+
+
+@app.post("/api/image/split-spread")
+async def split_spread_endpoint(
+    file: UploadFile = FILE_DEPENDENCY,
+    gutter_search_ratio: float = Form(0.2),
+):
+    """Split a two-page book spread image into left and right pages in scans/splits/."""
+    from ocr_mcp.tools._image import split_facing_pages
+
+    splits_dir = project_root / "scans" / "splits"
+    splits_dir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(file.filename or "spread.png").suffix or ".png"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
+    try:
+        res = await split_facing_pages(tmp_path, output_dir=str(splits_dir), gutter_search_ratio=gutter_search_ratio)
+        if not res.get("success"):
+            raise HTTPException(status_code=400, detail=res.get("message") or "Spread split failed")
+        left_name = Path(res["left_path"]).name
+        right_name = Path(res["right_path"]).name
+        res["left_url"] = f"/static/scans/splits/{left_name}"
+        res["right_url"] = f"/static/scans/splits/{right_name}"
+        return res
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            logger.debug("suppressed OSError cleaning spread temp file", exc_info=True)
+
+
+@app.post("/api/image/clean-shadow")
+async def clean_shadow_endpoint(
+    file: UploadFile = FILE_DEPENDENCY,
+    kernel_size: int = Form(21),
+):
+    """Normalize uneven book-spine/gutter illumination on an uploaded page scan."""
+    from ocr_mcp.tools._image import remove_gutter_shadow
+
+    cleaned_dir = project_root / "scans" / "cleaned"
+    cleaned_dir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(file.filename or "page.png").suffix or ".png"
+    out_name = f"clean_{uuid.uuid4().hex[:10]}{suffix}"
+    out_path = cleaned_dir / out_name
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
+    try:
+        res = await remove_gutter_shadow(tmp_path, output_path=str(out_path), kernel_size=kernel_size)
+        if not res.get("success"):
+            raise HTTPException(status_code=400, detail=res.get("message") or "Shadow cleanup failed")
+        res["output_url"] = f"/static/scans/cleaned/{out_name}"
+        return res
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            logger.debug("suppressed OSError cleaning shadow temp file", exc_info=True)
+
+
+@app.post("/api/diff")
+async def compare_documents_endpoint(payload: dict[str, Any]):
+    """Compare two document texts (or Corpus Depot entries) and return structured line-level diff hunks."""
+    import difflib
+
+    left_text = payload.get("left_text")
+    right_text = payload.get("right_text")
+    left_label = str(payload.get("left_label") or "Original")
+    right_label = str(payload.get("right_label") or "Revised")
+
+    if left_text is None and payload.get("left_corpus_id"):
+        from ocr_mcp.corpus import get_corpus_store
+
+        entry = get_corpus_store().get_document(str(payload["left_corpus_id"]))
+        if not entry:
+            raise HTTPException(status_code=404, detail="Left corpus document not found")
+        left_text = entry.get("ocr_text") or ""
+        left_label = entry.get("title") or left_label
+
+    if right_text is None and payload.get("right_corpus_id"):
+        from ocr_mcp.corpus import get_corpus_store
+
+        entry = get_corpus_store().get_document(str(payload["right_corpus_id"]))
+        if not entry:
+            raise HTTPException(status_code=404, detail="Right corpus document not found")
+        right_text = entry.get("ocr_text") or ""
+        right_label = entry.get("title") or right_label
+
+    left_str = str(left_text or "")
+    right_str = str(right_text or "")
+    left_lines = left_str.splitlines()
+    right_lines = right_str.splitlines()
+
+    matcher = difflib.SequenceMatcher(None, left_lines, right_lines)
+    hunks: list[dict[str, Any]] = []
+    added = removed = changed = equal = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        l_slice = left_lines[i1:i2]
+        r_slice = right_lines[j1:j2]
+        if tag == "equal":
+            equal += len(l_slice)
+        elif tag == "insert":
+            added += len(r_slice)
+        elif tag == "delete":
+            removed += len(l_slice)
+        elif tag == "replace":
+            changed += max(len(l_slice), len(r_slice))
+        hunks.append(
+            {
+                "tag": tag,
+                "left_start": i1 + 1,
+                "left_end": i2,
+                "right_start": j1 + 1,
+                "right_end": j2,
+                "left_lines": l_slice,
+                "right_lines": r_slice,
+            }
+        )
+
+    char_ratio = difflib.SequenceMatcher(None, left_str, right_str).ratio() if (left_str or right_str) else 1.0
+    unified = "\n".join(
+        difflib.unified_diff(left_lines, right_lines, fromfile=left_label, tofile=right_label, lineterm="")
+    )
+
+    return {
+        "success": True,
+        "left_label": left_label,
+        "right_label": right_label,
+        "similarity_percent": round(char_ratio * 100.0, 2),
+        "summary": {
+            "equal_lines": equal,
+            "added_lines": added,
+            "removed_lines": removed,
+            "changed_lines": changed,
+        },
+        "hunks": hunks,
+        "unified_diff": unified,
+    }
+
+
+@app.post("/api/export/searchable-pdf")
+async def export_searchable_pdf_endpoint(
+    file: UploadFile = FILE_DEPENDENCY,
+    backend: str = Form("auto"),
+    title: str = Form(""),
+):
+    """Run OCR with bounding boxes and stream a word/block-aligned searchable PDF."""
+    if not backend_manager or not backend_manager.get_available_backends():
+        raise HTTPException(
+            status_code=503,
+            detail="No OCR backends are currently available. Check Status or Settings to enable a backend.",
+        )
+
+    from fastapi.responses import Response
+
+    from ocr_mcp.tools._conversion import embed_ocr_text
+
+    suffix = Path(file.filename or "document.png").suffix or ".png"
+    stem = Path(file.filename or "searchable").stem
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp_in:
+        tmp_in.write(await file.read())
+        in_path = tmp_in.name
+    out_path = f"{in_path}.searchable.pdf"
+
+    try:
+        res = await embed_ocr_text(
+            image_path=in_path,
+            output_path=out_path,
+            ocr_backend=backend,
+            title=title.strip() or stem,
+            include_original_image=True,
+            backend_manager=backend_manager,
+        )
+        if not res.get("success") or not os.path.exists(out_path):
+            raise HTTPException(status_code=500, detail=res.get("message") or "Searchable PDF generation failed")
+
+        pdf_bytes = Path(out_path).read_bytes()
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'attachment; filename="{stem}-searchable.pdf"',
+                "X-OCR-Alignment-Mode": str(res.get("alignment_mode", "unknown")),
+                "X-OCR-Aligned-Spans": str(res.get("aligned_spans", 0)),
+            },
+        )
+    finally:
+        for p in (in_path, out_path):
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                logger.debug("suppressed OSError cleaning searchable pdf temp", exc_info=True)
+
+
+@app.post("/api/pdf/inspect")
+async def pdf_inspect_endpoint(file: UploadFile = FILE_DEPENDENCY):
+    """Inspect a PDF: return page thumbnails, dimensions, text previews, and blank-page flags."""
+    import base64
+
+    import fitz
+    import numpy as np
+
+    raw = await file.read()
+    try:
+        doc = fitz.open(stream=raw, filetype="pdf")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid PDF file: {e}") from e
+
+    pages_out: list[dict[str, Any]] = []
+    try:
+        for idx in range(len(doc)):
+            page = doc[idx]
+            text = (page.get_text("text") or "").strip()
+            pix = page.get_pixmap(matrix=fitz.Matrix(0.25, 0.25), alpha=False)
+            thumb_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
+
+            # Blank-page heuristic: no text AND very low pixel ink variance on thumbnail
+            arr = np.frombuffer(pix.samples, dtype=np.uint8)
+            gray_var = float(np.var(arr)) if arr.size else 0.0
+            is_blank = (len(text) < 5) and (gray_var < 25.0)
+
+            pages_out.append(
+                {
+                    "index": idx,
+                    "width": round(float(page.rect.width), 1),
+                    "height": round(float(page.rect.height), 1),
+                    "rotation": int(page.rotation),
+                    "char_count": len(text),
+                    "text_preview": text[:140],
+                    "is_blank": is_blank,
+                    "thumbnail": f"data:image/png;base64,{thumb_b64}",
+                }
+            )
+    finally:
+        doc.close()
+
+    return {
+        "success": True,
+        "filename": file.filename or "document.pdf",
+        "page_count": len(pages_out),
+        "blank_count": sum(1 for p in pages_out if p["is_blank"]),
+        "pages": pages_out,
+    }
+
+
+@app.post("/api/pdf/transform")
+async def pdf_transform_endpoint(
+    file: UploadFile = FILE_DEPENDENCY,
+    plan: str = Form(...),
+):
+    """Reorder, drop, and rotate pages of an uploaded PDF and stream the rebuilt PDF."""
+    import fitz
+    from fastapi.responses import Response
+
+    try:
+        page_ops = json.loads(plan)
+        if not isinstance(page_ops, list) or not page_ops:
+            raise ValueError("plan must be a non-empty JSON list of {index, rotation}")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid transform plan: {e}") from e
+
+    raw = await file.read()
+    try:
+        src_doc = fitz.open(stream=raw, filetype="pdf")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid PDF file: {e}") from e
+
+    out_doc = fitz.open()
+    try:
+        total = len(src_doc)
+        for op in page_ops:
+            idx = int(op.get("index", -1))
+            rot = int(op.get("rotation", 0)) % 360
+            if 0 <= idx < total:
+                out_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
+                if rot:
+                    out_doc[-1].set_rotation((out_doc[-1].rotation + rot) % 360)
+        if len(out_doc) == 0:
+            raise HTTPException(status_code=400, detail="No valid pages selected in transform plan")
+        pdf_bytes = out_doc.tobytes(garbage=3, deflate=True)
+    finally:
+        src_doc.close()
+        out_doc.close()
+
+    stem = Path(file.filename or "document").stem
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{stem}-edited.pdf"'},
+    )
+
+
+@app.post("/api/pdf/redact")
+async def pdf_redact_endpoint(
+    file: UploadFile = FILE_DEPENDENCY,
+    terms: str = Form(...),
+):
+    """Irreversibly redact matching terms from a PDF using PyMuPDF apply_redactions()."""
+    import fitz
+    from fastapi.responses import Response
+
+    term_list = [t.strip() for t in terms.replace("\n", ",").split(",") if t.strip()]
+    if not term_list:
+        raise HTTPException(status_code=400, detail="Provide at least one term to redact")
+
+    raw = await file.read()
+    try:
+        doc = fitz.open(stream=raw, filetype="pdf")
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid PDF file: {e}") from e
+
+    redaction_count = 0
+    try:
+        for page in doc:
+            page_hits = 0
+            for term in term_list:
+                rects = page.search_for(term)
+                for r in rects:
+                    page.add_redact_annot(r, fill=(0, 0, 0))
+                    page_hits += 1
+            if page_hits:
+                page.apply_redactions()
+                redaction_count += page_hits
+        pdf_bytes = doc.tobytes(garbage=3, deflate=True)
+    finally:
+        doc.close()
+
+    stem = Path(file.filename or "document").stem
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{stem}-redacted.pdf"',
+            "X-Redaction-Count": str(redaction_count),
+        },
+    )
+
+
 @app.get("/api/pipelines")
 async def get_pipelines():
     """Get available processing pipelines"""
@@ -1698,8 +2105,19 @@ async def optimize_background(job_id: str, file_path: str, target_quality: float
                         if not result.get("success"):
                             continue
 
-                        # Check quality score (mock for now)
-                        quality_score = result.get("quality_score", 0.5)
+                        # Estimate real OCR quality score from backend confidence and extracted text
+                        raw_conf = result.get("confidence")
+                        text_str = str(result.get("text") or result.get("markdown") or "").strip()
+                        if isinstance(raw_conf, (int, float)) and raw_conf > 0:
+                            quality_score = float(raw_conf) if raw_conf <= 1.0 else float(raw_conf) / 100.0
+                        elif text_str:
+                            printable = sum(1 for c in text_str if c.isalnum() or c in " \n\t.,;:!?-()/'\"")
+                            quality_score = round(
+                                min(0.95, (printable / len(text_str)) * min(1.0, len(text_str) / 40.0)), 4
+                            )
+                        else:
+                            quality_score = 0.0
+                        result["quality_score"] = quality_score
 
                         if quality_score >= target_quality:
                             processing_jobs[job_id]["status"] = "completed"
@@ -1735,27 +2153,94 @@ async def optimize_background(job_id: str, file_path: str, target_quality: float
 
 
 async def convert_background(job_id: str, file_path: str, target_format: str, ocr_mode: str, backend: str):
-    """Convert document format in background"""
+    """Convert document format in background and write a real output file."""
     try:
-        ocr_result = None
-        if target_format in ["pdf", "docx"]:
+        fmt = target_format.lower().lstrip(".")
+        converted_dir = project_root / "scans" / "converted"
+        converted_dir.mkdir(parents=True, exist_ok=True)
+        out_name = f"{job_id}.{fmt}"
+        out_path = converted_dir / out_name
+
+        if fmt == "pdf":
             if not backend_manager:
-                raise Exception("Backend manager not initialized")
+                raise RuntimeError("Backend manager not initialized")
+            from ocr_mcp.tools._conversion import embed_ocr_text
+
+            embed_res = await embed_ocr_text(
+                image_path=file_path,
+                output_path=str(out_path),
+                ocr_backend=backend,
+                backend_manager=backend_manager,
+            )
+            if not embed_res.get("success"):
+                raise RuntimeError(embed_res.get("message") or embed_res.get("error") or "PDF embedding failed")
+            result = {
+                "status": "completed",
+                "target_path": str(out_path),
+                "download_url": f"/static/scans/converted/{out_name}",
+                "format": "pdf",
+                "text_included": embed_res.get("characters_embedded", 0) > 0,
+                "characters_embedded": embed_res.get("characters_embedded", 0),
+            }
+        elif fmt in {"txt", "md"}:
+            if not backend_manager:
+                raise RuntimeError("Backend manager not initialized")
+            ocr_result = await backend_manager.process_with_backend(
+                backend_name=backend,
+                image_path=file_path,
+                mode="markdown" if fmt == "md" else (ocr_mode if ocr_mode != "auto" else "text"),
+            )
+            text_out = str(ocr_result.get("markdown") or ocr_result.get("text") or "")
+            out_path.write_text(text_out, encoding="utf-8")
+            result = {
+                "status": "completed",
+                "target_path": str(out_path),
+                "download_url": f"/static/scans/converted/{out_name}",
+                "format": fmt,
+                "text_included": bool(text_out.strip()),
+            }
+        elif fmt in {"png", "jpg", "jpeg", "webp", "tiff", "bmp"}:
+            from ocr_mcp.tools._conversion import convert_image
+
+            conv_res = await convert_image(source_path=file_path, target_path=str(out_path), format=fmt)
+            if not conv_res.get("success"):
+                raise RuntimeError(conv_res.get("message") or "Image conversion failed")
+            result = {
+                "status": "completed",
+                "target_path": str(out_path),
+                "download_url": f"/static/scans/converted/{out_name}",
+                "format": fmt,
+                "text_included": False,
+            }
+        elif fmt in {"docx", "xlsx"}:
+            if not backend_manager:
+                raise RuntimeError("Backend manager not initialized")
+            from ocr_mcp.tools._conversion import export_text_to_docx, export_text_to_xlsx
 
             ocr_result = await backend_manager.process_with_backend(
                 backend_name=backend,
                 image_path=file_path,
-                mode=ocr_mode if ocr_mode != "auto" else "text",
+                mode="markdown",
             )
-
-        # Convert format logic (simplified fallback for now)
-        # In a real scenario, this would call a PDF converter backend
-        result = {
-            "status": "completed",
-            "target_path": f"{file_path}.{target_format}",
-            "format": target_format,
-            "text_included": ocr_result is not None and ocr_result.get("success", False),
-        }
+            text_out = str(ocr_result.get("markdown") or ocr_result.get("text") or "")
+            exp_res = (
+                await export_text_to_docx(text_out, str(out_path))
+                if fmt == "docx"
+                else await export_text_to_xlsx(text_out, str(out_path))
+            )
+            if not exp_res.get("success"):
+                raise RuntimeError(exp_res.get("message") or f"{fmt.upper()} export failed")
+            result = {
+                "status": "completed",
+                "target_path": str(out_path),
+                "download_url": f"/static/scans/converted/{out_name}",
+                "format": fmt,
+                "text_included": bool(text_out.strip()),
+            }
+        else:
+            raise ValueError(
+                f"Unsupported target format '{target_format}'. Supported: pdf, docx, xlsx, txt, md, png, jpg, webp, tiff."
+            )
 
         processing_jobs[job_id]["status"] = "completed"
         processing_jobs[job_id]["result"] = result
@@ -1777,9 +2262,12 @@ async def convert_background(job_id: str, file_path: str, target_format: str, oc
 
 
 async def execute_pipeline_background(job_id: str, pipeline_id: str, file_path: str, backend: str = "auto"):
-    """Execute processing pipeline in background"""
+    """Execute processing pipeline in background using real image/OCR/conversion handlers."""
+    temp_intermediates: list[str] = []
     try:
-        # Define pipeline steps
+        from ocr_mcp.tools._conversion import convert_image
+        from ocr_mcp.tools._image import deskew_image, preprocess_image
+
         pipelines = {
             "basic_ocr": ["deskew_image", "enhance_image", "process_document"],
             "quality_focused": [
@@ -1797,31 +2285,62 @@ async def execute_pipeline_background(job_id: str, pipeline_id: str, file_path: 
         }
 
         steps = pipelines.get(pipeline_id, ["process_document"])
-        results = {}
+        results: dict[str, Any] = {}
+        current_path = file_path
+        last_ocr_result: dict[str, Any] | None = None
 
-        # Execute each step in sequence
         for step in steps:
             try:
                 if step == "process_document":
                     if not backend_manager:
-                        raise Exception("Backend manager not initialized")
+                        raise RuntimeError("Backend manager not initialized")
                     result = await backend_manager.process_with_backend(
                         backend_name=backend,
-                        image_path=file_path,
+                        image_path=current_path,
                         mode="text",
                     )
+                    last_ocr_result = result
                 elif step == "deskew_image":
-                    # Placeholder for deskew logic
-                    result = {"status": "skipped", "reason": "Not implemented"}
+                    result = await deskew_image(current_path)
+                    if result.get("success") and result.get("output_path"):
+                        current_path = str(result["output_path"])
+                        temp_intermediates.append(current_path)
                 elif step == "enhance_image":
-                    # Placeholder for enhance logic
-                    result = {"status": "skipped", "reason": "Not implemented"}
+                    result = await preprocess_image(
+                        source_path=current_path,
+                        grayscale=True,
+                        denoise=True,
+                        threshold=False,
+                        autocrop=False,
+                    )
+                    out_p = result.get("output_path") or result.get("processed_path")
+                    if result.get("success") and out_p and os.path.exists(str(out_p)):
+                        current_path = str(out_p)
+                        temp_intermediates.append(current_path)
                 elif step == "assess_ocr_quality":
-                    # Placeholder for quality assessment
-                    result = {"quality_score": 0.9}
+                    text_str = str(
+                        (last_ocr_result or {}).get("text") or (last_ocr_result or {}).get("markdown") or ""
+                    ).strip()
+                    raw_conf = (last_ocr_result or {}).get("confidence")
+                    if isinstance(raw_conf, (int, float)) and raw_conf > 0:
+                        score = float(raw_conf) if raw_conf <= 1.0 else float(raw_conf) / 100.0
+                    elif text_str:
+                        printable = sum(1 for c in text_str if c.isalnum() or c in " \n\t.,;:!?-()/'\"")
+                        score = round(min(0.95, (printable / len(text_str)) * min(1.0, len(text_str) / 40.0)), 4)
+                    else:
+                        score = 0.0
+                    result = {
+                        "quality_score": round(score, 4),
+                        "character_count": len(text_str),
+                        "word_count": len(text_str.split()) if text_str else 0,
+                    }
                 elif step == "convert_image_format":
-                    # Placeholder for conversion
-                    result = {"status": "skipped", "reason": "Not implemented"}
+                    converted_dir = project_root / "scans" / "converted"
+                    converted_dir.mkdir(parents=True, exist_ok=True)
+                    out_p = converted_dir / f"{job_id}_archive.png"
+                    result = await convert_image(source_path=current_path, target_path=str(out_p), format="png")
+                else:
+                    result = {"status": "skipped", "reason": f"Unknown step: {step}"}
 
                 results[step] = result
 
@@ -1836,20 +2355,23 @@ async def execute_pipeline_background(job_id: str, pipeline_id: str, file_path: 
             "results": results,
         }
 
-        # Clean up temp file
-        try:
-            os.unlink(file_path)
-        except OSError:
-            logger.debug("suppressed OSError in execute_pipeline_background", exc_info=True)
+        for p in [file_path, *temp_intermediates]:
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                logger.debug("suppressed OSError in execute_pipeline_background", exc_info=True)
 
     except Exception as e:
         logger.error(f"Pipeline execution failed for {job_id}: {e}")
         processing_jobs[job_id]["status"] = "failed"
         processing_jobs[job_id]["error"] = str(e)
-        try:
-            os.unlink(file_path)
-        except OSError:
-            logger.debug("suppressed OSError in execute_pipeline_background", exc_info=True)
+        for p in [file_path, *temp_intermediates]:
+            try:
+                if os.path.exists(p):
+                    os.unlink(p)
+            except OSError:
+                logger.debug("suppressed OSError in execute_pipeline_background", exc_info=True)
 
 
 # End of processing jobs
@@ -2138,12 +2660,17 @@ async def ocr_scanned_document(
             "error": None,
         }
 
-        # Process in background (note: we don't delete the file after processing for scans)
+        # Process in background (never delete the user's scan file)
         if backend_manager and backend_manager.get_available_backends():
             background_tasks.add_task(process_scanned_background, job_id, str(file_path), ocr_mode, backend, math=math)
-        else:
-            # demo mode
+        elif demo_mode:
             background_tasks.add_task(process_file_demo, job_id, str(file_path), filename, ocr_mode, backend)
+        else:
+            processing_jobs.pop(job_id, None)
+            raise HTTPException(
+                status_code=503,
+                detail="No OCR backends are currently available. Check Status or Settings to enable a backend.",
+            )
 
         return {"job_id": job_id, "status": "processing"}
 
@@ -2212,9 +2739,14 @@ async def ocr_selection(
         # Process in background (process_scanned_background uses the new crop file)
         if backend_manager and backend_manager.get_available_backends():
             background_tasks.add_task(process_scanned_background, job_id, crop_path_str, ocr_mode, backend)
-        else:
-            # demo mode
+        elif demo_mode:
             background_tasks.add_task(process_file_demo, job_id, crop_path_str, crop_filename, ocr_mode, backend)
+        else:
+            processing_jobs.pop(job_id, None)
+            raise HTTPException(
+                status_code=503,
+                detail="No OCR backends are currently available. Check Status or Settings to enable a backend.",
+            )
 
         return {"job_id": job_id, "status": "processing"}
 
@@ -2223,6 +2755,29 @@ async def ocr_selection(
     except Exception as e:
         logger.error(f"Failed to start OCR for selection: {e}")
         raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+@app.post("/api/photocopy/print")
+async def photocopy_print(payload: dict[str, Any]):
+    """Send a scanned document from scans/ to the OS default printer (Windows)."""
+    filename = str(payload.get("filename") or "").strip()
+    if not filename or "/" in filename or "\\" in filename or ".." in filename:
+        raise HTTPException(status_code=400, detail="Invalid scan filename")
+
+    scans_dir = (project_root / "scans").resolve()
+    file_path = (scans_dir / filename).resolve()
+    if not str(file_path).startswith(str(scans_dir)) or not file_path.exists():
+        raise HTTPException(status_code=404, detail=f"Scanned file {filename} not found")
+
+    if os.name != "nt":
+        return {"success": False, "message": "Direct OS printing is only supported on Windows; use browser print."}
+
+    try:
+        os.startfile(str(file_path), "print")  # type: ignore[attr-defined]
+        return {"success": True, "filename": filename, "message": "Sent to default Windows printer"}
+    except Exception as e:
+        logger.warning("Photocopy print failed for %s: %s", filename, e)
+        return {"success": False, "message": f"OS print failed: {e}"}
 
 
 async def process_scanned_background(

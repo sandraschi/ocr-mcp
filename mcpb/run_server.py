@@ -20,7 +20,6 @@ os.environ.setdefault("MCP_TRANSPORT", "http")
 if __name__ == "__main__":
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
-
     from ocr_mcp.server import app as _mcp
 
     app = FastAPI(title="ocr-mcp")
@@ -40,7 +39,7 @@ if __name__ == "__main__":
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    app.mount("/mcp", _mcp.http_app())
+    app.mount("/mcp", _mcp.http_app(path="/"))
 
     host = os.environ.get("OCR_HOST", "127.0.0.1")
     port = int(os.environ.get("OCR_PORT", os.environ.get("MCP_PORT", "10859")))

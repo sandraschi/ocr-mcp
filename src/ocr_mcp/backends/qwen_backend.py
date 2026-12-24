@@ -160,51 +160,13 @@ class QwenLayeredBackend(OCRBackend):
     async def _process_layers_for_ocr(self, layers: list[Image.Image], ocr_mode: str) -> dict[str, Any]:
         """Process decomposed layers for OCR.
 
-        NOTE: The layer decomposition pipeline is not yet integrated;
-        this returns the original image as a single layer with text-placeholder
-        content.  The confidence is derived from text quality.
+        Raises NotImplementedError until real Qwen-Image-Layered inference is wired;
+        never returns synthetic placeholder text.
         """
-        combined_text = ""
-        regions = []
-
-        for i, layer in enumerate(layers):
-            layer_text = f"Layer {i + 1} content"
-            combined_text += layer_text + "\n"
-            regions.append(
-                {
-                    "bbox": [0, 0, layer.width, layer.height],
-                    "text": layer_text,
-                    "confidence": 0.0,
-                    "layer": i,
-                }
-            )
-
-        alpha = sum(1 for c in combined_text if c.isalnum() or c in ".,;:!?-()[]{}'\" \t\n")
-        confidence = round(alpha / max(len(combined_text.strip()), 1), 4) if combined_text.strip() else 0.0
-
-        if ocr_mode == "text":
-            return {
-                "text": combined_text.strip(),
-                "backend": "qwen-layered",
-                "confidence": confidence,
-                "regions": [],
-            }
-        elif ocr_mode == "format":
-            return {
-                "text": combined_text.strip(),
-                "backend": "qwen-layered",
-                "confidence": confidence,
-                "structured": self._create_layered_structure(layers),
-                "regions": [],
-            }
-        else:  # fine-grained
-            return {
-                "text": combined_text.strip(),
-                "backend": "qwen-layered",
-                "confidence": confidence,
-                "regions": regions,
-                "structured": self._create_layered_structure(layers),
-            }
+        raise NotImplementedError(
+            "Qwen-Image-Layered OCR inference is not implemented yet. "
+            "Use an implemented backend such as indra-ocr, tesseract, easyocr, or mistral-ocr."
+        )
 
     def _create_layered_structure(self, layers: list[Image.Image]) -> dict[str, Any]:
         """Create structured output from layers"""
