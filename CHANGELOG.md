@@ -1,6 +1,10 @@
 
 ## [Unreleased] - 2026-10-26 (indra-ocr backend)
 
+### Security
+
+- `/apps/ensure` refuses app ids that lead out of the repos folder (`..`, a drive or a network path), so it can no longer start scripts from elsewhere.
+
 ### Added
 - **Indra OCR backend** (`indra_ocr_backend.py`) — Datalab-to 1M-param CPU OCR (ONNX, no Torch/GPU)
   - PDFs/images -> markdown/text/JSON with layout blocks + reading order + per-line boxes/confidence
