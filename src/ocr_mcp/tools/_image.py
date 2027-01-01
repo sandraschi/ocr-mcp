@@ -79,6 +79,9 @@ async def preprocess_image(
         from PIL import Image, ImageFilter, ImageOps
         # import numpy as np
 
+        guard = ErrorHandler.check_allowed_root(source_path)
+        if guard is not None:
+            return guard.to_dict()
         if not os.path.exists(source_path):
             return ErrorHandler.create_error("FILE_NOT_FOUND", f"File not found: {source_path}").to_dict()
 
@@ -201,6 +204,9 @@ async def deskew_image(image_path: str, method: str = "auto") -> dict[str, Any]:
         import numpy as np
 
         src = Path(image_path)
+        guard = ErrorHandler.check_allowed_root(image_path)
+        if guard is not None:
+            return guard.to_dict()
         if not src.exists():
             return ErrorHandler.create_error(
                 "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
@@ -264,6 +270,9 @@ async def rotate_image(image_path: str, angle: float, auto_rotate: bool = False)
     """Rotate an image clockwise by `angle` degrees and save alongside the source."""
     try:
         src = Path(image_path)
+        guard = ErrorHandler.check_allowed_root(image_path)
+        if guard is not None:
+            return guard.to_dict()
         if not src.exists():
             return ErrorHandler.create_error(
                 "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
@@ -300,6 +309,9 @@ async def split_facing_pages(
         import numpy as np
 
         src = Path(image_path)
+        guard = ErrorHandler.check_allowed_root(image_path)
+        if guard is not None:
+            return guard.to_dict()
         if not src.exists():
             return ErrorHandler.create_error(
                 "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
@@ -368,6 +380,9 @@ async def remove_gutter_shadow(
         import numpy as np
 
         src = Path(image_path)
+        guard = ErrorHandler.check_allowed_root(image_path)
+        if guard is not None:
+            return guard.to_dict()
         if not src.exists():
             return ErrorHandler.create_error(
                 "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"
@@ -419,6 +434,9 @@ async def is_blank_page(image_path: str, ink_threshold: float = 0.005) -> dict[s
         import numpy as np
 
         src = Path(image_path)
+        guard = ErrorHandler.check_allowed_root(image_path)
+        if guard is not None:
+            return guard.to_dict()
         if not src.exists():
             return ErrorHandler.create_error(
                 "FILE_NOT_FOUND", message_override=f"Image not found: {image_path}"

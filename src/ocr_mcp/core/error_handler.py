@@ -31,6 +31,8 @@ OCR-MCP Error Handler: Comprehensive error handling and user feedback system
 """
 
 import logging
+import os
+import tempfile
 import traceback
 from enum import Enum
 from pathlib import Path, PurePath
@@ -400,6 +402,34 @@ class ErrorHandler:
                 "recovery_flow": None,
             }
 
+    @staticmethod
+    def allowed_roots() -> list[Path]:
+        """Folders the server may read or write.
+
+        Set OCR_MCP_ALLOWED_ROOTS (os.pathsep-separated) to choose them. Without it,
+        the home folder, the temp folder and the working folder are allowed.
+        """
+        raw = os.environ.get("OCR_MCP_ALLOWED_ROOTS", "")
+        entries = [p for p in raw.split(os.pathsep) if p.strip()]
+        if not entries:
+            entries = [str(Path.home()), tempfile.gettempdir(), os.getcwd()]
+        return [Path(p).expanduser().resolve() for p in entries]
+
+    @classmethod
+    def check_allowed_root(cls, file_path: str | Path) -> OCRError | None:
+        """Reject any path that resolves outside the allowed folders (symlinks followed)."""
+        try:
+            resolved = Path(file_path).resolve()
+        except (OSError, RuntimeError):
+            return cls.create_error("PATH_TRAVERSAL", details={"file_path": str(file_path)})
+        if any(resolved.is_relative_to(root) for root in cls.allowed_roots()):
+            return None
+        return cls.create_error(
+            "PATH_TRAVERSAL",
+            message_override="Path is outside the allowed folders",
+            details={"file_path": str(file_path)},
+        )
+
     @classmethod
     def validate_file_path(cls, file_path: str | Path) -> OCRError | None:
         """Validate file path and return error if invalid"""
@@ -415,6 +445,10 @@ class ErrorHandler:
         parts = PurePath(raw.replace("\\", "/")).parts
         if ".." in parts:
             return cls.create_error("PATH_TRAVERSAL", details={"file_path": raw})
+
+        root_error = cls.check_allowed_root(file_path)
+        if root_error is not None:
+            return root_error
 
         path = Path(file_path)
 
